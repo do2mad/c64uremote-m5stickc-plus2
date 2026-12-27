@@ -54,6 +54,12 @@
 #include <esp_netif.h>
 #include <esp_netif_sta_list.h>
 #include <MFRC522_I2C.h>
+#include <esp_ota_ops.h>
+#include <Update.h>
+#include <WiFiClientSecure.h>
+#include <mbedtls/pk.h>
+#include <mbedtls/md.h>
+#include <mbedtls/base64.h>
 
 #include <algorithm>
 #include <cctype>
@@ -80,8 +86,8 @@ namespace {
 // Firmware version. Keep it up to date with every release - it is shown on
 // the status page and in the boot log and belongs to the CHANGELOG entry.
 // ---------------------------------------------------------------------------
-constexpr const char* kFwVersion = "1.6.0";
-constexpr const char* kFwDate    = "2026-11-19";
+constexpr const char* kFwVersion = "1.7.0";
+constexpr const char* kFwDate    = "2026-12-27";
 
 // ------------------------------------------------------------
 // Time and UI constants
@@ -104,6 +110,7 @@ constexpr uint32_t kHomeEffectMs = 5000;
 constexpr uint32_t kHomeLongEffectMs = 7000;
 constexpr uint32_t kHomeStaticMs = 1000;
 constexpr size_t kMaxCpuChoices = 16;
+constexpr size_t kMaxKernalChoices = 24;
 constexpr size_t kMaxJoyChoices = 6;
 
 // MiniJoyC: treat as offline only after several read errors
@@ -200,6 +207,8 @@ constexpr int kJoyThreshold = 100;
 enum MenuId : uint8_t {
   kMenuPowerOff = 0,
   kMenuCpuSpeed,
+  kMenuKernal,
+  kMenuConfig,
   kMenuNfc,
   kMenuWifi,
   kMenuJoySwap,
@@ -211,6 +220,8 @@ enum MenuId : uint8_t {
 constexpr const char* kMenuItems[] = {
     "PowerOff",
     "CPU Speed",
+    "Kernal",
+    "Config",
     "NFC / RFID",
     "WiFi",
     "Joystick Swap",
@@ -233,6 +244,8 @@ enum SettingsId : uint8_t {
   kSetStaticTime,
   kSetBrightness,
   kSetJoystick,        // port mapping in the c64u (config "Joystick Swapper")
+  kSetFwUpdate,        // firmware update from the internet
+  kSetAutoUpdate,      // look for new firmware in the background once a day
   kSetFactoryReset,
   kSetItemCount
 };
@@ -251,12 +264,22 @@ constexpr const char* kDisplayMenuItems[] = {
     "Static Time",
     "Brightness",
     "c64u Joystick",
+    "Firmware update",
+    "Update check",
     "Factory Reset",
 };
 constexpr size_t kDisplayMenuCount = sizeof(kDisplayMenuItems) / sizeof(kDisplayMenuItems[0]);
 static_assert(kDisplayMenuCount == static_cast<size_t>(kSetItemCount),
               "kDisplayMenuItems and SettingsId are out of sync");
 constexpr size_t kMenuCount = sizeof(kMenuItems) / sizeof(kMenuItems[0]);
+String otaSettingValue();
+void   otaOpenPage(uint32_t now);
+// "new firmware" notice until the update page has been opened once.
+bool   gOtaNotice = false;
+String kernalLabel(const String& file);
+String     gCfgCardFiles[24];      // .cfg files from /Flash/config for the card list
+size_t     gCfgCardCount  = 0;
+String gOtaNoticeVersion;
 static_assert(kMenuCount == static_cast<size_t>(kMenuIdCount),
               "kMenuItems and MenuId are out of sync");
 
@@ -315,6 +338,12 @@ enum class ScreenMode : uint8_t {
   WifiSaved,      // saved networks
   WifiPortal,     // Setup access point is running
   WifiDirect,     // direct mode: show credentials for the c64u
+  KernalMenu,
+  ConfigMenu,
+  CfgAsk,
+  CfgBrowse,
+  FwUpdate,
+  Busy,
 };
 
 // What a card can hold when it is not a file path.
@@ -328,6 +357,8 @@ enum class CardCmd : uint8_t {
   DeviceOff,       // switch the Stick itself off ("CMD:M5OFF")
   CpuSpeed,        // Argument = desired value, e.g. "10"
   JoySwap,         // Argument = target value; without one it toggles
+  Kernal,          // argument = ROM file on the c64u, e.g. "JiffyDOS_C64.bin"
+  Config,          // argument = .cfg file on the c64u (no path: /Flash/config/)
   Direct,          // argument = network (e.g. "192.168.4") or OFF; none = toggle
 };
 
@@ -435,6 +466,7 @@ struct SettingsState {
   DisplayEffectMode effectMode = DisplayEffectMode::Auto;
   bool joyOverlayEnabled = true;
   bool joyLedEnabled = true;
+  bool autoUpdate = true;
   uint8_t joyLedBrightness = 96;
   JoyThresholdMode joyThreshold = JoyThresholdMode::Threshold100;
   AnimationSpeedMode animationSpeed = AnimationSpeedMode::Normal;
@@ -480,6 +512,16 @@ struct AppState {
   String cpuWireOptions[kMaxCpuChoices];
   String cpuDisplayOptions[kMaxCpuChoices];
   size_t cpuChoiceCount = 0;
+  String kernalOptions[kMaxKernalChoices];
+  size_t kernalChoiceCount = 0;
+  String currentKernal;
+  int    kernalIndex = 0;
+  ScreenMode returnScreen = ScreenMode::Home;
+  String   busyTitle;
+  String   busyDetail;
+  size_t   busySent  = 0;
+  size_t   busyTotal = 0;
+  uint32_t lastInteractionMs = 0;
 
   String joyCategory;
   String joyItem;
@@ -1047,6 +1089,7 @@ void saveDisplaySettings() {
   prefs.putUChar("fx_mode", static_cast<uint8_t>(app.settings.effectMode));
   prefs.putBool("joy_ovl", app.settings.joyOverlayEnabled);
   prefs.putBool("joy_led", app.settings.joyLedEnabled);
+  prefs.putBool("ota_auto", app.settings.autoUpdate);
   prefs.putUChar("joy_led_br", app.settings.joyLedBrightness);
   prefs.putUChar("joy_thr", static_cast<uint8_t>(app.settings.joyThreshold));
   prefs.putUChar("anim_spd", static_cast<uint8_t>(app.settings.animationSpeed));
@@ -1066,6 +1109,7 @@ void loadDisplaySettings() {
   const uint8_t rawEffect = prefs.getUChar("fx_mode", static_cast<uint8_t>(app.settings.effectMode));
   app.settings.joyOverlayEnabled = prefs.getBool("joy_ovl", app.settings.joyOverlayEnabled);
   app.settings.joyLedEnabled = prefs.getBool("joy_led", app.settings.joyLedEnabled);
+  app.settings.autoUpdate = prefs.getBool("ota_auto", app.settings.autoUpdate);
   app.settings.joyLedBrightness = prefs.getUChar("joy_led_br", app.settings.joyLedBrightness);
   const uint8_t rawJoyThreshold = prefs.getUChar("joy_thr", static_cast<uint8_t>(app.settings.joyThreshold));
   const uint8_t rawAnimSpeed = prefs.getUChar("anim_spd", static_cast<uint8_t>(app.settings.animationSpeed));
@@ -1201,6 +1245,15 @@ void activateDisplaySetting(uint32_t now) {
 
     case kSetJoystick:
       cycleJoystickValue(now);
+      break;
+
+    case kSetFwUpdate:
+      otaOpenPage(now);
+      break;
+
+    case kSetAutoUpdate:
+      app.settings.autoUpdate = !app.settings.autoUpdate;
+      applyDisplaySettingChange(now, String("UPDATE CHECK ") + (app.settings.autoUpdate ? "ON" : "OFF"));
       break;
 
     case kSetFactoryReset:
@@ -1516,7 +1569,7 @@ int rawReadResponse(int fd, uint32_t timeoutMs, String* body, size_t maxBody) {
 
 // One complete request: connect, send, read the reply, close.
 int rawHttpRequest(const char* method, const String& path, bool authenticated, String* body,
-                   size_t maxBody) {
+                   size_t maxBody, const String* payload = nullptr) {
   int fd = -1;
   const int opened = rawOpen(gDirectMode ? kHttpConnectDirectMs : kHttpConnectTimeoutMs, &fd);
   if (opened != 0) return opened;
@@ -1526,11 +1579,20 @@ int rawHttpRequest(const char* method, const String& path, bool authenticated, S
   req += method;
   req += " " + path + " HTTP/1.1\r\nHost: " + targetHost() + "\r\n";
   if (authenticated && !targetPassword().isEmpty()) req += "X-Password: " + targetPassword() + "\r\n";
-  if (strcmp(method, "GET") != 0) req += "Content-Length: 0\r\n";
+  if (payload) {
+    req += "Content-Type: application/json\r\nContent-Length: " + String(payload->length()) + "\r\n";
+  } else if (strcmp(method, "GET") != 0) {
+    req += "Content-Length: 0\r\n";
+  }
   req += "Connection: close\r\n\r\n";
   if (!rawSendAll(fd, reinterpret_cast<const uint8_t*>(req.c_str()), req.length(), kHttpTimeoutMs)) {
     ::close(fd);
     return HTTPC_ERROR_SEND_HEADER_FAILED;
+  }
+  if (payload && !rawSendAll(fd, reinterpret_cast<const uint8_t*>(payload->c_str()), payload->length(),
+                             kHttpTimeoutMs)) {
+    ::close(fd);
+    return HTTPC_ERROR_SEND_PAYLOAD_FAILED;
   }
   const int code = rawReadResponse(fd, kHttpTimeoutMs, body, maxBody);
   ::close(fd);
@@ -2657,6 +2719,8 @@ void shutdownDevice() {
 //     CMD:POWEROFF=8      prompt, 8 s to confirm
 //     CMD:POWEROFF        prompt with the time configured on the device
 //     CMD:M5OFF           switch the Stick itself off
+//     CMD:KERNAL=JiffyDOS_C64.bin  switch the Kernal (permanent, reboot)
+//     CMD:CFG=JiffyDos601.cfg      load a configuration from the c64u (permanent, reboot)
 //     CMD:CPU=10          set the CPU to 10 MHz
 //     CMD:JOY             toggle the joystick ports (Normal <-> Swapped)
 //     CMD:JOY=SWAPPED     set the ports fixed; also NORMAL, WASD1, WASD2
@@ -2712,9 +2776,13 @@ bool parseCardCommand(const String& text, CardCommand* out) {
   else if (body == "CPU")      cmd.cmd = CardCmd::CpuSpeed;
   else if (body == "JOY" || body == "JOYSTICK") cmd.cmd = CardCmd::JoySwap;
   else if (body == "DIRECT" || body == "DIREKT") cmd.cmd = CardCmd::Direct;
+  else if (body == "KERNAL" || body == "KERNEL") cmd.cmd = CardCmd::Kernal;
+  else if (body == "CFG" || body == "CONFIG") cmd.cmd = CardCmd::Config;
   else return false;
 
   if (cmd.cmd == CardCmd::CpuSpeed && arg.isEmpty()) return false;
+  if (cmd.cmd == CardCmd::Kernal && arg.isEmpty()) return false;
+  if (cmd.cmd == CardCmd::Config && arg.isEmpty()) return false;
 
   *out = cmd;
   return true;
@@ -2741,6 +2809,8 @@ String cardCommandText(const CardCommand& c) {
                                    ? ("CMD:JOY=" + joyTokenFromValue(c.arg))
                                    : String("CMD:JOY");
     case CardCmd::Direct:   return c.hasArg ? ("CMD:DIRECT=" + c.arg) : String("CMD:DIRECT");
+    case CardCmd::Kernal:   return "CMD:KERNAL=" + c.arg;
+    case CardCmd::Config:   return "CMD:CFG=" + c.arg;
     default:                return "";
   }
 }
@@ -2760,6 +2830,8 @@ String cardCommandLabel(const CardCommand& c) {
     case CardCmd::JoySwap:  return (c.hasArg && !c.arg.isEmpty())
                                    ? ("Joystick " + joyLabelFromToken(c.arg))
                                    : String("Swap Joystick");
+    case CardCmd::Kernal:   return "Kernal " + kernalLabel(c.arg);
+    case CardCmd::Config:   return "Config " + c.arg;
     case CardCmd::Direct: {
       String a = c.arg;
       a.toUpperCase();
@@ -2776,7 +2848,9 @@ String cardCommandLabel(const CardCommand& c) {
 // c64u offers.
 constexpr size_t kCmdFixedCount = 10;
 
-size_t cmdListCount() { return kCmdFixedCount + app.joyChoiceCount + app.cpuChoiceCount; }
+size_t cmdListCount() {
+  return kCmdFixedCount + app.joyChoiceCount + app.cpuChoiceCount + app.kernalChoiceCount + gCfgCardCount;
+}
 
 CardCommand cmdListAt(size_t index) {
   CardCommand c;
@@ -2817,6 +2891,20 @@ CardCommand cmdListAt(size_t index) {
     c.cmd    = CardCmd::CpuSpeed;
     c.arg    = extractDigits(app.cpuDisplayOptions[rest]);
     c.hasArg = true;
+    return c;
+  }
+  rest -= app.cpuChoiceCount;
+  if (rest < app.kernalChoiceCount) {
+    c.cmd    = CardCmd::Kernal;
+    c.arg    = app.kernalOptions[rest];
+    c.hasArg = true;
+    return c;
+  }
+  rest -= app.kernalChoiceCount;
+  if (rest < gCfgCardCount) {
+    c.cmd    = CardCmd::Config;
+    c.arg    = gCfgCardFiles[rest];
+    c.hasArg = true;
   }
   return c;
 }
@@ -2824,8 +2912,13 @@ CardCommand cmdListAt(size_t index) {
 // Tag shown next to the list entry.
 const char* cmdListTag(size_t index) {
   if (index < kCmdFixedCount) return "";
-  if (index - kCmdFixedCount < app.joyChoiceCount) return "JOY";
-  return "CPU";
+  size_t rest = index - kCmdFixedCount;
+  if (rest < app.joyChoiceCount) return "JOY";
+  rest -= app.joyChoiceCount;
+  if (rest < app.cpuChoiceCount) return "CPU";
+  rest -= app.cpuChoiceCount;
+  if (rest < app.kernalChoiceCount) return "KRN";
+  return "CFG";
 }
 
 // ------------------------------------------------------------
@@ -3757,6 +3850,659 @@ void setCpuSpeed(int cpuIndex, uint32_t now) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Helpers for Kernal, configuration and firmware update (as on Core/Dial)
+// ---------------------------------------------------------------------------
+const uint16_t kColOk    = rgb565(110, 230, 170);
+const uint16_t kColErr   = rgb565(255, 120, 96);
+const uint16_t kColWarn  = rgb565(255, 170, 84);
+const uint16_t kColInfo  = rgb565(120, 220, 255);
+const uint16_t kColLabel = rgb565(156, 190, 228);
+const uint16_t kColText  = rgb565(212, 226, 248);
+
+inline void beep(uint16_t = 2000, uint32_t = 40) {}   // the Stick has no speaker
+
+void setScreen(ScreenMode next, uint32_t now) { setScreenMode(next, now); }
+
+bool requireNetwork(uint32_t now) {
+  if (netReady()) return true;
+  beginWiFi(now);
+  setModal("NO WIFI", kColWarn, now, 1600);
+  return false;
+}
+
+void drawBusyContent() {
+  canvas.fillScreen(rgb565(8, 14, 30));
+  canvas.setTextDatum(top_center);
+  canvas.setFont(&fonts::Font2);
+  canvas.setTextColor(rgb565(196, 224, 255));
+  canvas.drawString(app.busyTitle, canvas.width() / 2, 8);
+  canvas.setTextColor(kColText);
+  canvas.drawString(app.busyDetail, canvas.width() / 2, 36);
+  const int barX = 20, barY = 66, barW = canvas.width() - 40;
+  canvas.drawRoundRect(barX, barY, barW, 16, 5, rgb565(74, 108, 148));
+  if (app.busyTotal > 0) {
+    const int filled = static_cast<int>((static_cast<uint64_t>(barW - 4) * app.busySent) / app.busyTotal);
+    canvas.fillRect(barX + 2, barY + 2, std::max(0, filled), 12, kColOk);
+    char buf[40];
+    snprintf(buf, sizeof(buf), "%u / %u kB", static_cast<unsigned>(app.busySent / 1024),
+             static_cast<unsigned>(app.busyTotal / 1024));
+    canvas.setTextColor(kColLabel);
+    canvas.drawString(buf, canvas.width() / 2, 92);
+  } else {
+    canvas.setTextColor(kColLabel);
+    canvas.drawString("please wait...", canvas.width() / 2, 92);
+  }
+}
+
+void drawBusyScreen() {
+  drawBusyContent();
+  canvas.pushSprite(0, 0);
+}
+
+void publishProgress(size_t sent, size_t total) {
+  app.busySent  = sent;
+  app.busyTotal = total;
+  drawBusyScreen();
+}
+
+// ---------------------------------------------------------------------------
+// Switching the Kernal ROM
+//
+// The c64u keeps the Kernal as the configuration item "Kernal ROM" in the
+// category "C64 and Cartridge Settings". The choices ("presets") are the ROM
+// files stored on the c64u. Switching takes three steps: set the value, save
+// the category to flash (so it also survives switching off) and reboot the
+// c64u (machine:reboot) so that the C64 comes up with the new Kernal.
+//
+// ---------------------------------------------------------------------------
+constexpr const char* kKernalCategory = "C64 and Cartridge Settings";
+constexpr const char* kKernalItem     = "Kernal ROM";
+
+// Display name: without the .bin or .rom extension
+String kernalLabel(const String& file) {
+  String s = trimCopy(file);
+  const int dot = s.lastIndexOf('.');
+  if (dot > 0) {
+    String ext = s.substring(dot + 1);
+    ext.toLowerCase();
+    if (ext == "bin" || ext == "rom") s = s.substring(0, dot);
+  }
+  s.trim();
+  return s.isEmpty() ? trimCopy(file) : s;
+}
+
+bool refreshKernalChoices() {
+  const ApiResponse response = sendApiRequest(
+      "GET", "/v1/configs/" + urlEncode(kKernalCategory) + "/" + urlEncode(kKernalItem), true);
+  if (!response.apiOk) return false;
+
+  DynamicJsonDocument doc(6144);
+  if (deserializeJson(doc, response.body) != DeserializationError::Ok) return false;
+  JsonVariant item = doc[kKernalCategory][kKernalItem];
+  if (item.isNull()) return false;
+
+  app.kernalChoiceCount = 0;
+  for (JsonVariant v : item["presets"].as<JsonArray>()) {
+    if (app.kernalChoiceCount >= kMaxKernalChoices) break;
+    const String name = jsonValueToString(v);
+    if (trimCopy(name).isEmpty()) continue;   // empty entry = no replacement ROM
+    app.kernalOptions[app.kernalChoiceCount++] = name;
+  }
+  app.currentKernal = jsonValueToString(item["current"]);
+  return app.kernalChoiceCount > 0;
+}
+
+// Index for a name (e.g. from a card): exact first, then ignoring case,
+// finally also without the extension. -1 = not present.
+int kernalIndexFromName(const String& raw) {
+  const String name = trimCopy(raw);
+  const int count = static_cast<int>(app.kernalChoiceCount);
+  for (int i = 0; i < count; ++i) if (app.kernalOptions[i] == name) return i;
+  for (int i = 0; i < count; ++i) if (app.kernalOptions[i].equalsIgnoreCase(name)) return i;
+  for (int i = 0; i < count; ++i) {
+    if (kernalLabel(app.kernalOptions[i]).equalsIgnoreCase(kernalLabel(name))) return i;
+  }
+  return -1;
+}
+
+void setKernal(int index, uint32_t now) {
+  clearPendingPowerOff();
+  if (!requireNetwork(now)) return;
+  if (index < 0 || index >= static_cast<int>(app.kernalChoiceCount)) {
+    beep(500, 120);
+    setModal("KERNAL UNKNOWN", kColErr, now, 2000);
+    return;
+  }
+  const String name = app.kernalOptions[index];
+  if (name == app.currentKernal) {
+    setModal("KERNAL IS ACTIVE", kColInfo, now, 1600);
+    return;
+  }
+
+  const String base = "/v1/configs/" + urlEncode(kKernalCategory);
+  ApiResponse response = sendApiRequest(
+      "PUT", base + "/" + urlEncode(kKernalItem) + "?value=" + urlEncode(name), true);
+  if (!response.apiOk) {
+    beep(500, 120);
+    setModal(response.errors.isEmpty() ? String("KERNAL FAILED") : response.errors, kColErr, now, 2400);
+    return;
+  }
+  app.currentKernal = name;
+
+  response = sendApiRequest("PUT", base + ":save_to_flash", true);
+  if (!response.apiOk) {
+    beep(500, 120);
+    setModal("SAVE FAILED", kColErr, now, 2400);
+    return;
+  }
+
+  response = sendApiRequest("PUT", "/v1/machine:reboot", true);
+  if (!response.apiOk) {
+    beep(500, 120);
+    setModal("REBOOT FAILED", kColErr, now, 2400);
+    return;
+  }
+  beep(2600, 40);
+  setModal(kernalLabel(name), kColOk, now, 2200);
+}
+
+// ---------------------------------------------------------------------------
+// Saving and loading the configuration
+//
+// It is saved in the c64u's own format (.cfg, like "Save to file" in the
+// c64u menu): one section [category] per category, below it item=value.
+// The REST API cannot write files, so file access goes through the c64u's
+// FTP service (Network Settings > FTP File Service). Files from the Stick can
+// thus be loaded and renamed in the c64u menu, and vice versa.
+//
+// Network Settings, Ethernet Settings and WiFi settings are always left out
+// when saving and loading - otherwise a configuration could change the c64u
+// so that the Stick cannot reach it any more.
+// Loading is permanent: set the values via POST /v1/configs, save to flash,
+// reboot the c64u.
+// ---------------------------------------------------------------------------
+constexpr const char* kCfgDefaultDir = "/Flash/config";
+constexpr size_t      kCfgMaxEntries = 48;
+constexpr size_t      kCfgMaxFile    = 32768;
+enum class CfgAskKind  : uint8_t { SaveWhere, LoadWhere, Backup };
+enum class CfgBrowse   : uint8_t { Save, Load };
+enum class CfgEntryKind: uint8_t { Here, Up, Dir, File };
+struct CfgEntry {
+  String       name;
+  CfgEntryKind kind = CfgEntryKind::Dir;
+};
+CfgEntry   gCfgEntries[kCfgMaxEntries];
+size_t     gCfgCount      = 0;
+String     gCfgPath       = "/";
+CfgBrowse  gCfgMode       = CfgBrowse::Save;
+CfgAskKind gCfgAsk        = CfgAskKind::SaveWhere;
+int        gCfgAskIndex   = 0;     // 0 = yes, 1 = no
+int        gCfgIndex      = 0;
+int        gCfgMenuIndex  = 0;
+String     gCfgPendingFile;        // full path of the file to be loaded
+
+void publishProgress(size_t sent, size_t total);
+
+bool cfgSkipCategory(const String& cat) {
+  return cat.equalsIgnoreCase("Network Settings") || cat.equalsIgnoreCase("Ethernet Settings") ||
+         cat.equalsIgnoreCase("WiFi settings");
+}
+
+String cfgJoin(const String& dir, const String& name) {
+  if (dir.endsWith("/")) return dir + name;
+  return dir + "/" + name;
+}
+
+String cfgParent(const String& path) {
+  const int slash = path.lastIndexOf('/');
+  if (slash <= 0) return "/";
+  return path.substring(0, slash);
+}
+
+String cfgBaseName(const String& path) {
+  const int slash = path.lastIndexOf('/');
+  return slash >= 0 ? path.substring(slash + 1) : path;
+}
+
+// ---- FTP (only the essentials: login, PASV, LIST, RETR, STOR) ----------
+// Reads the reply up to its last line ("123 text") and returns the code.
+int ftpReply(WiFiClient& c, uint32_t timeoutMs = 8000, String* text = nullptr) {
+  String line;
+  const uint32_t t0 = millis();
+  while (millis() - t0 < timeoutMs) {
+    while (c.available()) {
+      const char ch = static_cast<char>(c.read());
+      if (ch == '\n') {
+        if (line.length() >= 4 && isdigit(static_cast<unsigned char>(line[0])) &&
+            isdigit(static_cast<unsigned char>(line[1])) && isdigit(static_cast<unsigned char>(line[2])) &&
+            line[3] == ' ') {
+          if (text) *text = line;
+          return line.substring(0, 3).toInt();
+        }
+        line = "";
+      } else if (ch != '\r') {
+        line += ch;
+      }
+    }
+    if (!c.connected() && !c.available()) return -1;
+    delay(2);
+  }
+  return -1;
+}
+
+int ftpCmd(WiFiClient& c, const String& cmd, String* text = nullptr) {
+  c.print(cmd + "\r\n");
+  return ftpReply(c, 8000, text);
+}
+
+bool ftpLogin(WiFiClient& c) {
+  if (!c.connect(targetHost().c_str(), 21, 4000)) return false;
+  if (ftpReply(c) != 220) return false;
+  int code = ftpCmd(c, "USER anonymous");
+  if (code == 331) code = ftpCmd(c, "PASS " + (targetPassword().isEmpty() ? String("c64uremote") : targetPassword()));
+  if (code != 230) return false;
+  return ftpCmd(c, "TYPE I") == 200;
+}
+
+// Passive mode: the c64u names address and port for the data connection.
+bool ftpPasv(WiFiClient& c, WiFiClient& data) {
+  String text;
+  if (ftpCmd(c, "PASV", &text) != 227) return false;
+  const int open = text.indexOf('(');
+  const int close = text.indexOf(')', open + 1);
+  if (open < 0 || close < 0) return false;
+  int v[6];
+  int field = 0;
+  String part;
+  const String inner = text.substring(open + 1, close) + ",";
+  for (size_t i = 0; i < inner.length() && field < 6; ++i) {
+    if (inner[i] == ',') { v[field++] = part.toInt(); part = ""; }
+    else part += inner[i];
+  }
+  if (field != 6) return false;
+  const uint16_t port = static_cast<uint16_t>(v[4] * 256 + v[5]);
+  return data.connect(targetHost().c_str(), port, 4000);
+}
+
+// Reads the data connection to its end (at most maxLen characters).
+bool ftpReadAll(WiFiClient& data, String* out, size_t maxLen) {
+  uint32_t last = millis();
+  while (data.connected() || data.available()) {
+    while (data.available()) {
+      const int ch = data.read();
+      if (ch < 0) break;
+      if (out->length() >= maxLen) { data.stop(); return false; }
+      *out += static_cast<char>(ch);
+      last = millis();
+    }
+    if (millis() - last > 8000) { data.stop(); return false; }
+    delay(1);
+  }
+  data.stop();
+  return true;
+}
+
+bool ftpRetr(const String& path, String* out) {
+  WiFiClient c, data;
+  if (!ftpLogin(c)) return false;
+  bool ok = ftpPasv(c, data);
+  if (ok) {
+    const int code = ftpCmd(c, "RETR " + path);
+    ok = (code == 150 || code == 125) && ftpReadAll(data, out, kCfgMaxFile) && ftpReply(c) == 226;
+  }
+  data.stop();
+  ftpCmd(c, "QUIT");
+  c.stop();
+  return ok;
+}
+
+bool ftpStor(const String& path, const String& content) {
+  WiFiClient c, data;
+  if (!ftpLogin(c)) return false;
+  bool ok = ftpPasv(c, data);
+  if (ok) {
+    const int code = ftpCmd(c, "STOR " + path);
+    ok = (code == 150 || code == 125);
+    if (ok) {
+      size_t sent = 0;
+      while (sent < content.length()) {
+        const size_t n = data.write(reinterpret_cast<const uint8_t*>(content.c_str()) + sent,
+                                    std::min<size_t>(1024, content.length() - sent));
+        if (n == 0) { ok = false; break; }
+        sent += n;
+      }
+      data.stop();
+      ok = (ftpReply(c) == 226) && ok;
+    }
+  }
+  data.stop();
+  ftpCmd(c, "QUIT");
+  c.stop();
+  return ok;
+}
+
+// Read a directory. Result: subdirectories and .cfg files.
+bool ftpList(const String& dir, bool withFiles, bool withHere) {
+  gCfgCount = 0;
+  if (withHere && dir != "/") gCfgEntries[gCfgCount++] = {"[ save here ]", CfgEntryKind::Here};
+  if (dir != "/")             gCfgEntries[gCfgCount++] = {".. back", CfgEntryKind::Up};
+
+  WiFiClient c, data;
+  if (!ftpLogin(c)) return false;
+  String listing;
+  bool ok = ftpPasv(c, data);
+  if (ok) {
+    const int code = ftpCmd(c, "LIST " + dir);
+    ok = (code == 150 || code == 125) && ftpReadAll(data, &listing, 16384) && ftpReply(c) == 226;
+  }
+  data.stop();
+  ftpCmd(c, "QUIT");
+  c.stop();
+  if (!ok) return false;
+
+  // Lines like "drw-rw-rw-   1 user  ftp   0 Jan 01  1980 Name with spaces"
+  CfgEntry files[kCfgMaxEntries];
+  size_t   fileCount = 0;
+  int start = 0;
+  while (start < static_cast<int>(listing.length())) {
+    int end = listing.indexOf('\n', start);
+    if (end < 0) end = listing.length();
+    String line = listing.substring(start, end);
+    start = end + 1;
+    line.replace("\r", "");
+    if (line.length() < 10) continue;
+    const bool isDir = line[0] == 'd';
+    int pos = 0;
+    for (int field = 0; field < 8 && pos >= 0; ++field) {
+      while (pos < static_cast<int>(line.length()) && line[pos] != ' ') ++pos;
+      while (pos < static_cast<int>(line.length()) && line[pos] == ' ') ++pos;
+    }
+    if (pos <= 0 || pos >= static_cast<int>(line.length())) continue;
+    const String name = line.substring(pos);
+    if (name == "." || name == "..") continue;
+    if (isDir) {
+      if (gCfgCount < kCfgMaxEntries) gCfgEntries[gCfgCount++] = {name, CfgEntryKind::Dir};
+    } else if (withFiles && name.length() > 4 && name.substring(name.length() - 4).equalsIgnoreCase(".cfg")) {
+      if (fileCount < kCfgMaxEntries) files[fileCount++] = {name, CfgEntryKind::File};
+    }
+  }
+  for (size_t i = 0; i < fileCount && gCfgCount < kCfgMaxEntries; ++i) gCfgEntries[gCfgCount++] = files[i];
+  return true;
+}
+
+// Time via NTP (home network only). Empty if there is no valid time.
+String cfgTimeStamp() {
+  struct tm t;
+  if (!getLocalTime(&t, 0) || t.tm_year < 124) {
+    if (gDirectMode) return "";
+    configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org", "time.google.com");
+    if (!getLocalTime(&t, 4000) || t.tm_year < 124) return "";
+  }
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%02d%02d%02d-%02d%02d", t.tm_year % 100, t.tm_mon + 1, t.tm_mday,
+           t.tm_hour, t.tm_min);
+  return String(buf);
+}
+
+// Only characters every file system copes with.
+String cfgSafeName(const String& in) {
+  String out;
+  for (size_t i = 0; i < in.length(); ++i) {
+    const char ch = in[i];
+    if (isalnum(static_cast<unsigned char>(ch)) || ch == '-' || ch == '_' || ch == '#' || ch == '+') out += ch;
+    else if (ch == ' ' || ch == '.') out += '_';
+  }
+  return out;
+}
+
+// Name for a new file: <Kernal>_<YYMMDD-hhmm>.cfg, at most 31 characters.
+// If the Kernal name is too long, the date only. Without time (no NTP) "config".
+String cfgNewName(const String& prefix, const String& stamp) {
+  String base;
+  if (stamp.isEmpty())                        base = prefix.isEmpty() ? String("config") : prefix.substring(0, 27);
+  else if (prefix.isEmpty() || prefix.length() + 1 + stamp.length() > 27) base = stamp;
+  else                                        base = prefix + "_" + stamp;
+  return base;
+}
+
+// Appends -2, -3 ... if the name already exists in the directory.
+String cfgUniqueName(const String& base) {
+  for (int n = 1; n < 100; ++n) {
+    const String name = (n == 1 ? base : base + "-" + String(n)) + ".cfg";
+    bool taken = false;
+    for (size_t i = 0; i < gCfgCount; ++i) {
+      if (gCfgEntries[i].kind == CfgEntryKind::File && gCfgEntries[i].name.equalsIgnoreCase(name)) taken = true;
+    }
+    if (!taken) return name;
+  }
+  return base + ".cfg";
+}
+
+// Read the current configuration and store it as .cfg in dir. Empty = all good.
+String cfgSaveTo(const String& dir, const String& prefix, String* savedName) {
+  const ApiResponse list = sendApiRequest("GET", "/v1/configs", true);
+  if (!list.jsonOk) return "categories missing";
+  DynamicJsonDocument catDoc(4096);
+  if (deserializeJson(catDoc, list.body) != DeserializationError::Ok) return "categories missing";
+  JsonArray cats = catDoc["categories"].as<JsonArray>();
+  const size_t total = cats.size();
+  if (total == 0) return "categories missing";
+
+  String text;
+  text.reserve(8192);
+  size_t index = 0;
+  for (JsonVariant v : cats) {
+    const String cat = v.as<const char*>();
+    ++index;
+    publishProgress(index, total + 1);
+    if (cfgSkipCategory(cat)) continue;
+    const ApiResponse r = sendApiRequest("GET", "/v1/configs/" + urlEncode(cat), true);
+    if (!r.jsonOk) continue;
+    DynamicJsonDocument doc(8192);
+    if (deserializeJson(doc, r.body) != DeserializationError::Ok) continue;
+    JsonObject items = doc[cat].as<JsonObject>();
+    if (items.isNull()) continue;
+    text += "[" + cat + "]\n";
+    for (JsonPair kv : items) text += String(kv.key().c_str()) + "=" + jsonValueToString(kv.value()) + "\n";
+    text += "\n";
+  }
+  if (text.isEmpty()) return "categories missing";
+
+  app.busyDetail = "to the c64u ...";
+  publishProgress(total, total + 1);
+  if (!ftpList(dir, true, false)) return "FTP: no connection";
+  const String name = cfgUniqueName(cfgNewName(cfgSafeName(prefix), cfgTimeStamp()));
+  if (!ftpStor(cfgJoin(dir, name), text)) return "file not writable";
+  if (savedName) *savedName = name;
+  return "";
+}
+
+// POST with JSON content (for /v1/configs). Returns the HTTP code.
+int cfgPostJson(const String& path, const String& payload, String* body) {
+  return rawHttpRequest("POST", path, true, body, kRawMaxBody, &payload);
+}
+
+void cfgJsonAppend(String& out, const String& s) {
+  out += '"';
+  for (size_t i = 0; i < s.length(); ++i) {
+    const char ch = s[i];
+    if (ch == '"' || ch == '\\') { out += '\\'; out += ch; }
+    else if (static_cast<uint8_t>(ch) >= 0x20) out += ch;
+  }
+  out += '"';
+}
+
+// Load a .cfg from the c64u: set, save to flash, reboot. Empty = all good.
+String cfgLoadFile(const String& path) {
+  String text;
+  if (!ftpRetr(path, &text)) return "file not readable";
+
+  // .cfg -> {"category":{"item":"value",...},...}. The value stays
+  // unchanged (" 0 dB" has a leading space).
+  String json = "{";
+  bool   inCat = false, skip = false, firstCat = true, firstItem = true;
+  int    items = 0;
+  int    start = 0;
+  while (start < static_cast<int>(text.length())) {
+    int end = text.indexOf('\n', start);
+    if (end < 0) end = text.length();
+    String line = text.substring(start, end);
+    start = end + 1;
+    line.replace("\r", "");
+    if (line.isEmpty()) continue;
+    if (line[0] == '[' && line.endsWith("]")) {
+      if (inCat) json += "}";
+      const String cat = line.substring(1, line.length() - 1);
+      skip  = cfgSkipCategory(cat);
+      inCat = !skip;
+      if (inCat) {
+        if (!firstCat) json += ",";
+        cfgJsonAppend(json, cat);
+        json += ":{";
+        firstCat  = false;
+        firstItem = true;
+      }
+      continue;
+    }
+    if (!inCat) continue;
+    const int eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    if (!firstItem) json += ",";
+    cfgJsonAppend(json, line.substring(0, eq));
+    json += ":";
+    cfgJsonAppend(json, line.substring(eq + 1));
+    firstItem = false;
+    ++items;
+  }
+  if (inCat) json += "}";
+  json += "}";
+  if (items == 0) return "file empty";
+
+  app.busyDetail = "sending ...";
+  publishProgress(1, 3);
+  String body;
+  const int code = cfgPostJson("/v1/configs", json, &body);
+  // 400 = single items rejected (e.g. display-only values), the rest applies.
+  if (code != 200 && code != 400) return "sending failed";
+
+  app.busyDetail = "saving to flash ...";
+  publishProgress(2, 3);
+  if (!sendApiRequest("PUT", "/v1/configs:save_to_flash", true).apiOk) return "saving failed";
+
+  app.busyDetail = "rebooting ...";
+  publishProgress(3, 3);
+  if (!sendApiRequest("PUT", "/v1/machine:reboot", true).apiOk) return "reboot failed";
+  app.currentKernal = "";          // may have changed
+  return "";
+}
+
+void cfgBeginBusy(const String& title, const String& detail) {
+  app.returnScreen = app.screen;
+  app.screen       = ScreenMode::Busy;
+  app.busyTitle    = title;
+  app.busyDetail   = detail;
+  app.busySent     = 0;
+  app.busyTotal    = 0;
+  drawBusyScreen();
+}
+
+void cfgSaveNow(const String& dir, uint32_t now) {
+  if (!requireNetwork(now)) return;
+  refreshKernalChoices();
+  cfgBeginBusy("Save config", "reading ...");
+  String name;
+  const String err = cfgSaveTo(dir, kernalLabel(app.currentKernal), &name);
+  app.screen = ScreenMode::ConfigMenu;
+  if (err.isEmpty()) { beep(2600, 40); setModal(String("SAVED: ") + name, kColOk, millis(), 2600); }
+  else               { beep(500, 160); setModal(err, kColErr, millis(), 2600); }
+}
+
+void cfgLoadNow(const String& path, bool backup, uint32_t now) {
+  if (!requireNetwork(now)) return;
+  const ScreenMode back = (app.screen == ScreenMode::Busy) ? app.returnScreen : app.screen;
+  cfgBeginBusy("Load config", cfgBaseName(path));
+  if (backup) {
+    String name;
+    const String err = cfgSaveTo(cfgParent(path), "current", &name);
+    if (!err.isEmpty()) {
+      app.screen = back;
+      beep(500, 160);
+      setModal(String("Backup: ") + err, kColErr, millis(), 2600);
+      return;
+    }
+    app.busyDetail = cfgBaseName(path);
+  }
+  const String err = cfgLoadFile(path);
+  app.screen = (back == ScreenMode::CfgAsk || back == ScreenMode::CfgBrowse) ? ScreenMode::ConfigMenu : back;
+  if (err.isEmpty()) { beep(2600, 40); setModal(String("LOADED: ") + cfgBaseName(path), kColOk, millis(), 2600); }
+  else               { beep(500, 160); setModal(err, kColErr, millis(), 2600); }
+}
+
+void cfgOpenAsk(CfgAskKind kind, uint32_t now) {
+  gCfgAsk      = kind;
+  gCfgAskIndex = (kind == CfgAskKind::Backup) ? 1 : 0;   // backup: default no, otherwise yes
+  setScreen(ScreenMode::CfgAsk, now);
+}
+
+void cfgOpenBrowse(CfgBrowse mode, const String& dir, uint32_t now) {
+  if (!requireNetwork(now)) return;
+  gCfgMode  = mode;
+  gCfgPath  = dir;
+  gCfgIndex = 0;
+  if (!ftpList(dir, mode == CfgBrowse::Load, mode == CfgBrowse::Save)) {
+    beep(500, 160);
+    setModal("FTP: listing failed", kColErr, now, 2400);
+    return;
+  }
+  setScreen(ScreenMode::CfgBrowse, now);
+}
+
+// For the card list: remember the .cfg files from /Flash/config.
+void cfgRefreshCardFiles() {
+  gCfgCardCount = 0;
+  if (!ftpList(kCfgDefaultDir, true, false)) return;
+  for (size_t i = 0; i < gCfgCount && gCfgCardCount < 24; ++i) {
+    if (gCfgEntries[i].kind == CfgEntryKind::File) gCfgCardFiles[gCfgCardCount++] = gCfgEntries[i].name;
+  }
+}
+
+void cfgMenuSelect(uint32_t now) {
+  beep(2000, 20);
+  if (gCfgMenuIndex == 0) cfgOpenAsk(CfgAskKind::SaveWhere, now);
+  else                    cfgOpenAsk(CfgAskKind::LoadWhere, now);
+}
+
+void cfgAskSelect(uint32_t now) {
+  const bool yes = (gCfgAskIndex == 0);
+  switch (gCfgAsk) {
+    case CfgAskKind::SaveWhere:
+      if (yes) cfgSaveNow(kCfgDefaultDir, now);
+      else     cfgOpenBrowse(CfgBrowse::Save, "/", now);
+      break;
+    case CfgAskKind::LoadWhere:
+      cfgOpenBrowse(CfgBrowse::Load, yes ? String(kCfgDefaultDir) : String("/"), now);
+      break;
+    case CfgAskKind::Backup:
+      cfgLoadNow(gCfgPendingFile, yes, now);
+      break;
+  }
+}
+
+void cfgBrowseSelect(uint32_t now) {
+  if (gCfgCount == 0) return;
+  const CfgEntry e = gCfgEntries[std::max(0, std::min(gCfgIndex, static_cast<int>(gCfgCount) - 1))];
+  switch (e.kind) {
+    case CfgEntryKind::Here: cfgSaveNow(gCfgPath, now); break;
+    case CfgEntryKind::Up:   cfgOpenBrowse(gCfgMode, cfgParent(gCfgPath), now); break;
+    case CfgEntryKind::Dir:  cfgOpenBrowse(gCfgMode, cfgJoin(gCfgPath, e.name), now); break;
+    case CfgEntryKind::File:
+      gCfgPendingFile = cfgJoin(gCfgPath, e.name);
+      cfgOpenAsk(CfgAskKind::Backup, now);
+      break;
+  }
+}
+
 // Looks for the item with "Joystick" in its name inside a category.
 bool inspectJoyCategory(const String& category, String* itemOut, String* valueOut) {
   const ApiResponse response = sendApiRequest("GET", "/v1/configs/" + urlEncode(category), true);
@@ -4002,6 +4748,31 @@ void runCardCommand(const CardCommand& cmd, const String& uid, uint32_t now) {
       if (cmd.hasArg && !cmd.arg.isEmpty()) applyJoystickValue(cmd.arg, now);
       else                                  toggleJoystickSwap(now);
       return;
+
+    case CardCmd::Kernal: {
+      // Fetch the list fresh - the Kernal may have been changed on the c64u too.
+      if (!requireNetwork(now)) return;
+      if (!refreshKernalChoices()) {
+        setModal("NO KERNAL LIST", kColErr, now, 2000);
+        return;
+      }
+      const int index = kernalIndexFromName(cmd.arg);
+      if (index < 0) {
+        setModal("KERNAL MISSING: " + kernalLabel(cmd.arg), kColErr, now, 2600);
+        return;
+      }
+      setKernal(index, now);
+      return;
+    }
+
+    case CardCmd::Config: {
+      // Without a path the file is in /Flash/config, without extension .cfg is meant.
+      String path = cmd.arg;
+      if (path.indexOf('.') < 0) path += ".cfg";
+      if (!path.startsWith("/")) path = cfgJoin(kCfgDefaultDir, path);
+      cfgLoadNow(path, false, now);
+      return;
+    }
 
     case CardCmd::Direct: {
       // Cards read repeatedly (card left lying) must not upset anything:
@@ -4929,7 +5700,8 @@ void drawMenu() {
     const bool selected = index == selectedIndex;
     const uint16_t fill = selected ? rgb565(58, 102, 184) : rgb565(18, 30, 52);
     const uint16_t border = selected ? rgb565(184, 228, 255) : rgb565(74, 108, 148);
-    const uint16_t text = selected ? TFT_WHITE : rgb565(212, 226, 248);
+    const uint16_t text = selected ? TFT_WHITE
+                        : (index == kMenuSettings && gOtaNotice) ? kColInfo : rgb565(212, 226, 248);
 
     canvas.fillRoundRect(12, y, 216, 20, 8, fill);
     canvas.drawRoundRect(12, y, 216, 20, 8, border);
@@ -4997,6 +5769,8 @@ void drawDisplaySettings() {
       String(staticDurationLabel(app.settings.staticDuration)),
       brightnessLabel(app.settings.brightness),
       app.joyValue.isEmpty() ? String("?") : joyLabelFromToken(app.joyValue),
+      otaSettingValue(),
+      String(app.settings.autoUpdate ? "On" : "Off"),
       "Now"};
 
   constexpr int visibleRows = 4;
@@ -5314,6 +6088,464 @@ void drawDirect() {
   canvas.drawString("Power = off", canvas.width() - 8, 102);
 }
 
+// ===========================================================================
+//  Firmware update from the internet (OTA)
+// ===========================================================================
+// The installation page (webflash, build-webflash.sh) puts an ota.json next
+// to the firmware.bin of every device and language:
+//   {"variant":"stick-en","version":"1.7.0","size":1198928,
+//    "sha256":"<64 hex digits>","sig":"<Base64>","file":"firmware.bin"}
+// "sig" is an ECDSA signature (P-256, SHA-256) over the text
+// "<variant>|<version>|<sha256>", made with Martin's private key.
+// It is only installed when the signature matches the public key built in
+// here and the downloaded file has exactly this checksum.
+// So it does not matter which way the file came. That is why the HTTPS
+// connection is deliberately not checked against a root certificate: Let's
+// Encrypt changes its roots, a built-in certificate would make updates
+// impossible at some point.
+// It is written to the second program slot (partitions min_spiffs.csv); only
+// after a successful check does the device start from there. The old layout
+// (huge_app.csv) has no second slot - then it has to be installed once
+// via USB or webflash.
+// ===========================================================================
+#ifndef C64U_OTA_BASE_URL
+#define C64U_OTA_BASE_URL "https://1mhz.de/M5-webflash/firmware/"
+#endif
+// Can be overridden for testing by build flag, e.g. -DC64U_OTA_BASE_URL=\"http://192.168.1.10:8000/\"
+constexpr const char* kOtaBaseUrl = C64U_OTA_BASE_URL;
+constexpr const char* kOtaVariant = "stick-en";
+static const char kOtaPubKey[] =
+    "-----BEGIN PUBLIC KEY-----\n"
+    "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEyoEpN6Mj9S5ja9mmVtad3+FazVpg\n"
+    "yfPRmLrmInidqSQ46fVy7jWciQWoxYgKBlzb5vzjH8DdV5oiQ3QAEUdFLg==\n"
+    "-----END PUBLIC KEY-----\n";
+
+enum class OtaState : uint8_t { Idle, UpToDate, Available, Error };
+struct OtaInfo {
+  OtaState state = OtaState::Idle;
+  String   version;
+  String   sha256;
+  String   sig;
+  String   file;
+  String   detail;
+  size_t   size = 0;
+};
+OtaInfo gOta;
+
+String otaSettingValue() {
+  return gOta.state == OtaState::Available ? String("new ") + gOta.version : String("v") + kFwVersion;
+}
+
+// "1.10.0" is newer than "1.9.2": compare part by part as numbers.
+int compareVersions(const String& a, const String& b) {
+  size_t ia = 0, ib = 0;
+  for (int part = 0; part < 4; ++part) {
+    long va = 0, vb = 0;
+    while (ia < a.length() && isdigit(static_cast<unsigned char>(a[ia]))) va = va * 10 + (a[ia++] - '0');
+    while (ib < b.length() && isdigit(static_cast<unsigned char>(b[ib]))) vb = vb * 10 + (b[ib++] - '0');
+    if (va != vb) return va < vb ? -1 : 1;
+    if (ia < a.length()) ++ia;
+    if (ib < b.length()) ++ib;
+  }
+  return 0;
+}
+
+String otaHex(const uint8_t* data, size_t len) {
+  static const char* hex = "0123456789abcdef";
+  String out;
+  out.reserve(len * 2);
+  for (size_t i = 0; i < len; ++i) {
+    out += hex[data[i] >> 4];
+    out += hex[data[i] & 0x0F];
+  }
+  return out;
+}
+
+// Is there a second program slot an update fits into?
+bool otaSlotAvailable() { return esp_ota_get_next_update_partition(nullptr) != nullptr; }
+
+// Check the signature from ota.json against the built-in key.
+bool otaSignatureOk(const String& message, const String& sigB64) {
+  uint8_t sig[96];
+  size_t  sigLen = 0;
+  if (mbedtls_base64_decode(sig, sizeof(sig), &sigLen,
+                            reinterpret_cast<const unsigned char*>(sigB64.c_str()), sigB64.length()) != 0) {
+    return false;
+  }
+  uint8_t hash[32];
+  const mbedtls_md_info_t* md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+  if (mbedtls_md(md, reinterpret_cast<const unsigned char*>(message.c_str()), message.length(), hash) != 0) {
+    return false;
+  }
+  mbedtls_pk_context pk;
+  mbedtls_pk_init(&pk);
+  int rc = mbedtls_pk_parse_public_key(&pk, reinterpret_cast<const unsigned char*>(kOtaPubKey), sizeof(kOtaPubKey));
+  if (rc == 0) rc = mbedtls_pk_verify(&pk, MBEDTLS_MD_SHA256, hash, sizeof(hash), sig, sigLen);
+  mbedtls_pk_free(&pk);
+  return rc == 0;
+}
+
+// https -> encrypted, but without certificate check (see above); http only for testing.
+bool otaBegin(HTTPClient& http, WiFiClientSecure& tls, WiFiClient& plain, const String& url) {
+  http.setTimeout(15000);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  if (url.startsWith("https://")) {
+    tls.setInsecure();
+    return http.begin(tls, url);
+  }
+  return http.begin(plain, url);
+}
+
+void otaFail(OtaInfo& o, const String& detail) {
+  o.state  = OtaState::Error;
+  o.detail = detail;
+}
+void otaFail(const String& detail) { otaFail(gOta, detail); }
+
+// Fetch and check ota.json. The result is in gOta afterwards.
+void otaFetch(OtaInfo& out) {
+  out = OtaInfo();
+  if (gDirectMode || WiFi.status() != WL_CONNECTED) { otaFail(out, "home network only"); return; }
+
+  WiFiClientSecure tls;
+  WiFiClient       plain;
+  HTTPClient       http;
+  if (!otaBegin(http, tls, plain, String(kOtaBaseUrl) + kOtaVariant + "/ota.json")) {
+    otaFail(out, "no connection");
+    return;
+  }
+  const char* wantHeaders[] = {"Content-Type"};
+  http.collectHeaders(wantHeaders, 1);
+  const int code = http.GET();
+  if (code != 200) {
+    http.end();
+    otaFail(out, code > 0 ? "HTTP " + String(code) : String("no internet"));
+    return;
+  }
+  // An ota.json is small (below 1 KB). Do not even read web pages (missing file).
+  const String ctype = http.header("Content-Type");
+  if (ctype.indexOf("html") >= 0 || http.getSize() > 4096) {
+    http.end();
+    otaFail(out, "no update file");
+    return;
+  }
+  const String body = http.getString();
+  http.end();
+
+  DynamicJsonDocument doc(1024);
+  // If the file is missing, the web server redirects to an HTML page (HTTP 200).
+  if (body.startsWith("<") || body.indexOf("<html") >= 0) { otaFail(out, "no update file"); return; }
+  if (deserializeJson(doc, body) != DeserializationError::Ok) { otaFail(out, "ota.json broken"); return; }
+  const String variant = doc["variant"] | "";
+  out.version = String(doc["version"] | "");
+  out.sha256  = String(doc["sha256"] | "");
+  out.sig     = String(doc["sig"] | "");
+  out.file    = String(doc["file"] | "firmware.bin");
+  out.size    = doc["size"] | 0;
+  out.sha256.toLowerCase();
+
+  if (variant != kOtaVariant) { otaFail(out, "wrong device"); return; }
+  if (out.version.isEmpty() || out.size == 0 || out.sha256.length() != 64 || out.sig.isEmpty() ||
+      out.file.indexOf('/') >= 0) {
+    otaFail(out, "ota.json incomplete");
+    return;
+  }
+  if (!otaSignatureOk(variant + "|" + out.version + "|" + out.sha256, out.sig)) {
+    otaFail(out, "signature invalid");
+    return;
+  }
+  out.state = compareVersions(out.version, kFwVersion) > 0 ? OtaState::Available : OtaState::UpToDate;
+}
+
+volatile bool gOtaAutoRunning = false;
+volatile bool gOtaAutoDone    = false;
+OtaInfo       gOtaAutoResult;
+bool          gOtaAutoTried   = false;   // without time: once per power-on
+uint32_t      gOtaAutoRetryMs = 0;
+
+void otaCheck() {
+  // If the background check is running, wait for it to finish (never two TLS connections).
+  while (gOtaAutoRunning) delay(20);
+  otaFetch(gOta);
+}
+
+// Automatic check: at most once a day, home network only, only on the home
+// screen, in a task of its own (the TLS setup takes 1-3 s and must not stall
+// the display). It only notifies and never installs by itself.
+// The day is kept in NVS (c64uremote/ota_day, YYYYMMDD); without a valid time
+// it checks once per power-on.
+void otaAutoTask(void*) {
+  OtaInfo result;
+  otaFetch(result);
+  gOtaAutoResult  = result;
+  __sync_synchronize();
+  gOtaAutoDone    = true;
+  gOtaAutoRunning = false;
+  vTaskDelete(nullptr);
+}
+
+uint32_t otaToday() {
+  struct tm t;
+  if (!getLocalTime(&t, 0) || t.tm_year < 124) return 0;
+  return static_cast<uint32_t>((t.tm_year + 1900) * 10000 + (t.tm_mon + 1) * 100 + t.tm_mday);
+}
+
+void otaAutoService(uint32_t now) {
+  static bool ntpStarted = false;
+  if (gOtaAutoDone) {
+    gOtaAutoDone = false;
+    const OtaInfo result = gOtaAutoResult;
+    Serial.printf("[OTA] auto: state=%d v=%s %s screen=%d\n", static_cast<int>(result.state),
+                  result.version.c_str(), result.detail.c_str(), static_cast<int>(app.screen));
+    if (result.state == OtaState::UpToDate || result.state == OtaState::Available) {
+      const uint32_t today = otaToday();
+      if (today != 0) {
+        prefs.begin("c64uremote", false);
+        prefs.putUInt("ota_day", today);
+        prefs.end();
+      }
+      if (result.state == OtaState::Available && app.screen != ScreenMode::FwUpdate) {
+        gOta              = result;
+        gOtaNotice        = true;
+        gOtaNoticeVersion = result.version;
+        app.home.frameDirty = true;
+        if (app.screen == ScreenMode::Home) setModal("UPDATE v" + result.version, kColInfo, now, 6000);
+      }
+    } else {
+      gOtaAutoRetryMs = now + 3600000UL;   // no internet etc.: try again in an hour
+      gOtaAutoTried   = false;
+    }
+    return;
+  }
+  if (!app.settings.autoUpdate || gOtaAutoRunning || gDirectMode || !netReady()) return;
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (!ntpStarted) {
+    configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org", "time.google.com");
+    ntpStarted = true;
+  }
+  if (now < 45000UL) return;                                   // let the start settle first
+  if (gOtaAutoRetryMs != 0 && static_cast<int32_t>(now - gOtaAutoRetryMs) < 0) return;
+  if (app.screen != ScreenMode::Home || now - app.lastInteractionMs < 5000) return;
+  if (gOta.state == OtaState::Available) return;              // already found
+  if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < 45000) return;
+
+  const uint32_t today = otaToday();
+  if (today != 0) {
+    prefs.begin("c64uremote", true);
+    const uint32_t last = prefs.getUInt("ota_day", 0);
+    prefs.end();
+#ifndef C64U_OTA_BASE_URL
+    if (last == today) return;     // test server build: check on every power-on
+#else
+    (void)last;
+    if (gOtaAutoTried) return;
+#endif
+  } else {
+    if (now < 180000UL || gOtaAutoTried) return;               // wait 3 min for NTP
+  }
+  gOtaAutoTried   = true;
+  gOtaAutoRetryMs = 0;
+  gOtaAutoRunning = true;
+  Serial.printf("[OTA] auto: checking (heap %u)\n", static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
+  if (xTaskCreate(otaAutoTask, "otaAuto", 12288, nullptr, 1, nullptr) != pdPASS) gOtaAutoRunning = false;
+}
+
+// Loads the firmware into the free program slot. Empty = all good.
+String otaDownload() {
+  WiFiClientSecure tls;
+  WiFiClient       plain;
+  HTTPClient       http;
+  if (!otaBegin(http, tls, plain, String(kOtaBaseUrl) + kOtaVariant + "/" + gOta.file)) return "no connection";
+  const int code = http.GET();
+  if (code != 200) {
+    http.end();
+    return code > 0 ? "HTTP " + String(code) : String("download failed");
+  }
+  const int len = http.getSize();
+  if (len > 0 && static_cast<size_t>(len) != gOta.size) { http.end(); return "size does not match"; }
+  if (!Update.begin(gOta.size, U_FLASH)) { http.end(); return "no room for update"; }
+
+  mbedtls_md_context_t md;
+  mbedtls_md_init(&md);
+  mbedtls_md_setup(&md, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 0);
+  mbedtls_md_starts(&md);
+
+  WiFiClient* stream = http.getStreamPtr();
+  static uint8_t buf[2048];
+  size_t   done     = 0;
+  uint32_t lastData = millis();
+  uint32_t lastDraw = 0;
+  String   err;
+  while (done < gOta.size) {
+    const size_t avail = stream->available();
+    if (avail == 0) {
+      if (!http.connected())                { err = "connection lost";   break; }
+      if (millis() - lastData > 15000)      { err = "timeout"; break; }
+      delay(2);
+      continue;
+    }
+    const size_t want = std::min(sizeof(buf), std::min(avail, gOta.size - done));
+    const int n = stream->readBytes(buf, want);
+    if (n <= 0) continue;
+    lastData = millis();
+    mbedtls_md_update(&md, buf, n);
+    if (Update.write(buf, n) != static_cast<size_t>(n)) { err = "write error"; break; }
+    done += n;
+    if (millis() - lastDraw > 250) {
+      publishProgress(done, gOta.size);
+      lastDraw = millis();
+    }
+  }
+  http.end();
+
+  uint8_t hash[32];
+  mbedtls_md_finish(&md, hash);
+  mbedtls_md_free(&md);
+  if (err.isEmpty() && done != gOta.size)                err = "download incomplete";
+  if (err.isEmpty() && otaHex(hash, 32) != gOta.sha256)  err = "checksum wrong";
+  if (!err.isEmpty()) {
+    Update.abort();
+    return err;
+  }
+  if (!Update.end(true)) return "update failed";   // sets the new boot slot
+  return "";
+}
+
+// After confirming: download, check, switch over, restart.
+void otaInstall(uint32_t now) {
+  if (gOta.state != OtaState::Available) return;
+  if (!otaSlotAvailable()) {
+    otaFail("reinstall via USB first");
+    beep(500, 160);
+    return;
+  }
+  app.returnScreen = app.screen;
+  app.screen       = ScreenMode::Busy;
+  app.busyTitle    = "Firmware update";
+  app.busyDetail   = "v" + gOta.version;
+  app.busySent     = 0;
+  app.busyTotal    = gOta.size;
+  drawBusyScreen();
+
+  const String err = otaDownload();
+  if (err.isEmpty()) {
+    beep(2600, 80);
+    app.busyDetail = "done - restarting";
+    publishProgress(gOta.size, gOta.size);
+    delay(1500);
+    ESP.restart();
+  }
+  app.screen = app.returnScreen;
+  otaFail(err);
+  beep(500, 160);
+  setModal(err, kColErr, millis(), 3000);
+}
+
+// ---- Kernal, Konfiguration, Firmware-Update ------------------------------
+void drawKernalMenu() {
+  const int count    = static_cast<int>(app.kernalChoiceCount);
+  const int selected = std::max(0, std::min(app.kernalIndex, count - 1));
+  drawListFrame("KERNAL", count, selected);
+  if (count == 0) {
+    canvas.setTextDatum(middle_center);
+    canvas.setFont(&fonts::Font2);
+    canvas.setTextColor(kColErr);
+    canvas.drawString("no Kernal list", canvas.width() / 2, 66);
+    return;
+  }
+  const int start = listWindowStart(selected, count);
+  for (int row = 0; row < kListRows && start + row < count; ++row) {
+    const int index = start + row;
+    drawListEntry(row, kernalLabel(app.kernalOptions[index]),
+                  app.kernalOptions[index] == app.currentKernal ? "active" : "", index == selected);
+  }
+}
+
+void drawConfigMenu() {
+  drawListFrame("CONFIG", 2, gCfgMenuIndex);
+  drawListEntry(0, "Save", "", gCfgMenuIndex == 0);
+  drawListEntry(1, "Load", "", gCfgMenuIndex == 1);
+}
+
+void drawCfgAsk() {
+  drawMenuTitle(gCfgAsk == CfgAskKind::SaveWhere ? "SAVE"
+                : gCfgAsk == CfgAskKind::LoadWhere ? "LOAD" : "BACKUP");
+  canvas.setTextDatum(top_center);
+  canvas.setFont(&fonts::Font2);
+  canvas.setTextColor(kColWarn);
+  if (gCfgAsk == CfgAskKind::Backup) {
+    canvas.drawString("back up current config first?", canvas.width() / 2, 28);
+    canvas.setTextColor(kColLabel);
+    canvas.drawString("as current-date.cfg", canvas.width() / 2, 46);
+  } else {
+    canvas.drawString(gCfgAsk == CfgAskKind::SaveWhere ? "save in /Flash/config?" : "load from /Flash/config?", canvas.width() / 2, 34);
+  }
+  drawListEntry(2, "Yes", "", gCfgAskIndex == 0);
+  drawListEntry(3, gCfgAsk == CfgAskKind::Backup ? "No" : "No, choose directory", "", gCfgAskIndex == 1);
+}
+
+void drawCfgBrowse() {
+  const int count    = static_cast<int>(gCfgCount);
+  const int selected = std::max(0, std::min(gCfgIndex, count - 1));
+  drawListFrame(gCfgPath.c_str(), count, selected);
+  if (count == 0) {
+    canvas.setTextDatum(middle_center);
+    canvas.setFont(&fonts::Font2);
+    canvas.setTextColor(kColLabel);
+    canvas.drawString("(empty)", canvas.width() / 2, 66);
+    return;
+  }
+  const int start = listWindowStart(selected, count);
+  for (int row = 0; row < kListRows && start + row < count; ++row) {
+    const CfgEntry& e = gCfgEntries[start + row];
+    const char* tag = e.kind == CfgEntryKind::Dir ? "DIR" : e.kind == CfgEntryKind::File ? "CFG" : "";
+    drawListEntry(row, e.name, tag, start + row == selected);
+  }
+}
+
+void drawFwUpdate() {
+  drawMenuTitle("FIRMWARE");
+  canvas.setTextDatum(top_center);
+  canvas.setFont(&fonts::Font2);
+  canvas.setTextColor(kColText);
+  canvas.drawString(String("installed: v") + kFwVersion, canvas.width() / 2, 26);
+
+  String   line1;
+  String   line2;
+  uint16_t color = kColInfo;
+  switch (gOta.state) {
+    case OtaState::Idle:      line1 = "looking for update ..."; break;
+    case OtaState::UpToDate:  line1 = "up to date"; line2 = "no newer version"; color = kColOk; break;
+    case OtaState::Available:
+      line1 = "v" + gOta.version + " available";
+      line2 = String(static_cast<unsigned>(gOta.size / 1024)) + " kB";
+      color = kColWarn;
+      break;
+    case OtaState::Error:     line1 = "Error"; line2 = gOta.detail; color = kColErr; break;
+  }
+  canvas.setFont(&fonts::Font4);
+  canvas.setTextColor(color);
+  canvas.drawString(line1, canvas.width() / 2, 48);
+  canvas.setFont(&fonts::Font2);
+  canvas.setTextColor(kColLabel);
+  canvas.drawString(line2, canvas.width() / 2, 80);
+  if (!otaSlotAvailable()) {
+    canvas.setTextColor(kColWarn);
+    canvas.drawString("update only after USB install", canvas.width() / 2, 98);
+  }
+  canvas.setTextColor(kColLabel);
+  canvas.drawString(gOta.state == OtaState::Available ? "PWR = install" : "PWR = search again", canvas.width() / 2, 116);
+}
+
+void otaOpenPage(uint32_t now) {
+  gOtaNotice = false;
+  gOta = OtaInfo();
+  setScreenMode(ScreenMode::FwUpdate, now);
+  render(now);
+  otaCheck();
+  app.home.frameDirty = true;
+}
+
 // ============================================================================
 //  Navigation
 // ============================================================================
@@ -5344,6 +6576,18 @@ int* listSelection(int* countOut) {
     case ScreenMode::CmdPick:
       *countOut = static_cast<int>(cmdListCount());
       return &app.cmdIndex;
+    case ScreenMode::KernalMenu:
+      *countOut = static_cast<int>(std::max<size_t>(1, app.kernalChoiceCount));
+      return &app.kernalIndex;
+    case ScreenMode::ConfigMenu:
+      *countOut = 2;
+      return &gCfgMenuIndex;
+    case ScreenMode::CfgAsk:
+      *countOut = 2;
+      return &gCfgAskIndex;
+    case ScreenMode::CfgBrowse:
+      *countOut = static_cast<int>(std::max<size_t>(1, gCfgCount));
+      return &gCfgIndex;
     default:
       *countOut = 0;
       return nullptr;
@@ -5368,6 +6612,13 @@ void goBack(uint32_t now) {
       break;
     case ScreenMode::Menu:
       setScreenMode(ScreenMode::Home, now);
+      break;
+    case ScreenMode::CfgAsk:
+    case ScreenMode::CfgBrowse:
+      setScreenMode(ScreenMode::ConfigMenu, now);
+      break;
+    case ScreenMode::FwUpdate:
+      setScreenMode(ScreenMode::DisplaySettings, now);
       break;
     case ScreenMode::NfcRead:
     case ScreenMode::NfcWrite:
@@ -5412,6 +6663,8 @@ void nfcMenuSelect(uint32_t now) {
       // offers the values that are actually available.
       if (!app.cpuPathKnown) refreshCpuValue();
       if (!app.joyPathKnown) resolveJoyPath();
+      // Kernal ROMs and .cfg files from the c64u for the card list
+      if (netReady()) { refreshKernalChoices(); cfgRefreshCardFiles(); }
       app.cmdIndex = 0;
       setScreenMode(ScreenMode::CmdPick, now);
       break;
@@ -5591,6 +6844,20 @@ void activateCurrent(uint32_t now) {
       break;
     case ScreenMode::Menu:            handleMenuSelect(now); break;
     case ScreenMode::CpuMenu:         setCpuSpeed(app.cpuIndex, now); break;
+    case ScreenMode::KernalMenu:      setKernal(app.kernalIndex, now); break;
+    case ScreenMode::ConfigMenu:      cfgMenuSelect(now); break;
+    case ScreenMode::CfgAsk:          cfgAskSelect(now); break;
+    case ScreenMode::CfgBrowse:       cfgBrowseSelect(now); break;
+    case ScreenMode::FwUpdate:
+      if (gOta.state == OtaState::Available) {
+        otaInstall(now);
+      } else {
+        gOta = OtaInfo();
+        render(now);
+        otaCheck();
+      }
+      break;
+    case ScreenMode::Busy:            break;
     case ScreenMode::Status:          runConnectionTest(now); break;
     case ScreenMode::DisplaySettings: activateDisplaySetting(now); break;
     case ScreenMode::NfcMenu:         nfcMenuSelect(now); break;
@@ -5618,6 +6885,12 @@ void drawAppUi() {
     case ScreenMode::Home:            break;
     case ScreenMode::Menu:            drawMenu(); break;
     case ScreenMode::CpuMenu:         drawCpuMenu(); break;
+    case ScreenMode::KernalMenu:      drawKernalMenu(); break;
+    case ScreenMode::ConfigMenu:      drawConfigMenu(); break;
+    case ScreenMode::CfgAsk:          drawCfgAsk(); break;
+    case ScreenMode::CfgBrowse:       drawCfgBrowse(); break;
+    case ScreenMode::FwUpdate:        drawFwUpdate(); break;
+    case ScreenMode::Busy:            drawBusyContent(); break;
     case ScreenMode::Status:          drawStatus(); break;
     case ScreenMode::DisplaySettings: drawDisplaySettings(); break;
     case ScreenMode::NfcMenu:         drawNfcMenu(); break;
@@ -5699,6 +6972,21 @@ void handleMenuSelect(uint32_t now) {
       refreshCpuValue();
       app.cpuIndex = cpuIndexFromValue(app.currentCpuValue);
       setScreenMode(ScreenMode::CpuMenu, now);
+      break;
+
+    case kMenuKernal:
+      clearPendingPowerOff();
+      if (!requireNetwork(now)) break;
+      if (!refreshKernalChoices()) { setModal("NO KERNAL LIST", kColErr, now, 2000); break; }
+      app.kernalIndex = std::max(0, kernalIndexFromName(app.currentKernal));
+      setScreenMode(ScreenMode::KernalMenu, now);
+      break;
+
+    case kMenuConfig:
+      clearPendingPowerOff();
+      if (!requireNetwork(now)) break;
+      gCfgMenuIndex = 0;
+      setScreenMode(ScreenMode::ConfigMenu, now);
       break;
 
     case kMenuNfc:
@@ -5815,10 +7103,12 @@ void loop() {
   M5.update();
   const uint32_t now = millis();
 
+  if (M5.BtnA.wasPressed() || M5.BtnB.wasPressed() || M5.BtnPWR.wasPressed()) app.lastInteractionMs = now;
   serviceWiFi(now);
   servicePortal(now);
   refreshConnectionStatus(now);
   wolService(now);
+  otaAutoService(now);
   updateMiniJoyStatusLed();
   serviceRfid(now);
 

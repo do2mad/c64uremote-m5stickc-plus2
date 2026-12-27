@@ -50,7 +50,8 @@ The ready-made firmware can be installed straight from the browser, with no VS
 Code or PlatformIO: open **https://1mhz.de/M5-webflash/** in **Chrome** or **Edge** on a computer
 (Safari and Firefox cannot do USB), connect the Stick with a USB **data** cable,
 pick device and language and click *Install*. The same page also
-installs every later update.
+installs every later update – from version 1.7.0 on this also works directly on
+the device (chapter *Firmware update from the internet*).
 
 The firmware from the page contains no credentials. Set up WiFi and the c64u
 address on the device afterwards as described below. If the connection fails,
@@ -136,6 +137,8 @@ A press of the power button (or joystick right) opens the menu:
 |---|---|
 | **PowerOff** | switch the C64 off — asks once |
 | **CPU Speed** | pick a clock speed, the list comes from the c64u |
+| **Kernal** | switch the C64 Kernal ROM (e.g. JiffyDOS, DolphinDOS) |
+| **Config** | save or load the c64u configuration |
 | **NFC / RFID** | read and write cards |
 | **WLAN** | set up and manage networks |
 | **Joystick Swap** | swap the joystick ports on the C64 (Normal ↔ Swapped) |
@@ -169,6 +172,65 @@ This is the mapping **inside the C64**, not the MiniJoyC on the stick. The
 Ultimate firmware has no dedicated remote command for it; the stick sets the
 *Joystick Swapper* item in the C64 configuration, exactly like the clock speed.
 The state therefore survives until it is changed again.
+
+# Switching the Kernal
+
+The **Kernal** menu lists every Kernal ROM on your c64u – the Stick reads the list
+straight from the device. The active Kernal is shown at the top.
+
+Pick one with **B**, **PWR** sets it. The Stick sets it, **saves it to the c64u's
+flash** and restarts the C64. The new Kernal therefore stays active after power-off.
+If it is already active, only *KERNAL IS ACTIVE* appears.
+
+Copy new Kernal ROMs to the c64u as usual (folder `/Flash/roms`) and they show up in
+the Stick as well.
+
+# Saving and loading the configuration
+
+**Config** saves the complete c64u configuration to a file or loads a saved one
+back – for example one configuration per game or demo.
+
+The files live **on the c64u** in its own format (`.cfg`), like *Save to file* in
+the c64u menu. You can therefore also load and rename them in the c64u menu, and the
+Stick loads files you saved on the c64u.
+
+Requirement: on the c64u, the **FTP File Service** under *Network Settings* is
+enabled (factory default). The Stick reads and writes the files through it.
+
+## Saving
+
+In the questions, choose with **B**, **PWR** confirms, **A** goes back.
+
+1. Choose **Config → Save**.
+2. Question *save in /Flash/config?* – **Yes** (default) saves there right away.
+3. **No, choose directory** shows the folders of the c64u. **PWR** opens a folder,
+   *.. back* goes up one level, **[ save here ]** stores the file in the open folder.
+
+The file name is made of the active Kernal plus date and time, e.g.
+`C64DolphinDos26_261227-1405.cfg` (year, month, day – hour, minute). If the name
+would be longer than 31 characters, only the date is used. If the name already
+exists, `-2` is appended. The Stick gets the time from the internet.
+
+## Loading
+
+1. Choose **Config → Load**.
+2. Question *load from /Flash/config?* – **Yes** shows the files there, **No** lets
+   you look in another folder.
+3. Pick a file.
+4. Question *back up current config first?* – default **No**. With **Yes** the
+   current configuration is written to `current_<date>.cfg` in the same folder first.
+
+The Stick then sets all values, **saves them to the c64u's flash** and restarts the
+C64. The loaded configuration therefore stays after power-off.
+
+## Good to know
+
+- The **Network**, **Ethernet** and **WiFi** sections are always left out when
+  saving and loading, so a configuration can never change the c64u in a way that
+  locks the Stick out.
+- A file may contain only part of the settings, e.g. just the Kernal – then only
+  that part changes.
+- A card does it without asking, see *Command cards*.
 
 # Setting up Wi-Fi
 
@@ -361,13 +423,16 @@ Available commands:
 | **CPU x MHz** | set a clock speed |
 | **Swap Joystick** | toggle the joystick ports (Normal ↔ Swapped) |
 | **Joystick Normal / Swapped / WASD P1 / WASD P2** | set the port mapping to a fixed value |
+| **Kernal …** | Switches the Kernal permanently and restarts the C64 |
+| **Config …** | Loads a configuration from the c64u permanently and restarts |
 
 ## Creating a command card
 
 1. Choose *NFC / RFID → CMD-Karte*.
 2. Pick the command from the list. The stick fetches the joystick mappings and
    the CPU steps from the c64u beforehand; *JOY* or *CPU* is shown on the
-   right.
+   right. After them come the Kernal ROMs (*KRN*) and the files from
+   `/Flash/config` (*CFG*).
 3. Present a card. *KARTE OK* means: written and read back for verification.
 
 A card can be rewritten as often as you like. The content stays a plain NDEF
@@ -414,6 +479,8 @@ CMD:JOY             toggle the joystick ports
 CMD:JOY=SWAPPED     set the ports fixed; also NORMAL, WASD1, WASD2
 CMD:DIRECT=192.168.4  switch direct mode on with this network
 CMD:DIRECT=OFF      direct mode off, back to the stored WiFi
+CMD:KERNAL=JiffyDOS_C64.bin   switch the Kernal (permanent, reboot)
+CMD:CFG=JiffyDos601.cfg      load a configuration (permanent, reboot)
 ```
 
 Case and spaces do not matter. The M5Dial and M5Stack Core use the same format —
@@ -483,6 +550,33 @@ logged in to the direct network.
   set up –, POWER reports *c64u NOT REACHABLE*.
 - While the c64u is running, POWER stays the normal power-off with confirmation.
 
+# Firmware update from the internet
+
+From version 1.7.0 on, the Stick fetches new firmware itself – no computer needed.
+
+1. Choose **Settings → Firmware update**. The installed version is shown at the top.
+2. The Stick asks 1mhz.de. It shows *up to date* or the new version and its size.
+3. **PWR** to install it. A bar shows the progress, then the Stick restarts.
+   Settings and WiFi data are kept.
+
+The update works on the home network only, not in direct mode (no internet there).
+
+**Automatic check:** with *Settings → Update check* set to *On* (factory default), the
+Stick looks by itself **once a day** – in the background, shortly after it has
+connected and is on the home screen. If there is a new version, *UPDATE v…* appears
+briefly, the **Settings** menu entry turns blue and *Firmware update* shows *new …*. It never installs by itself, only after
+you confirm it in the menu.
+
+**Security:** every firmware is digitally signed. The Stick checks the signature and
+the checksum and installs only firmware that comes from the project and was built for
+exactly this device and language. If the download breaks off, the current firmware
+stays untouched.
+
+**Needed once:** the update requires a new layout of the Stick's memory. Coming from
+a version before 1.7.0, install 1.7.0 **once** through the webflash page (see
+*Flashing the firmware*). When asked whether to erase the device, choose *not to
+erase* and your settings are kept. All later updates then go through the menu.
+
 # Settings at a glance
 
 Every setting is saved immediately and survives a restart.
@@ -523,6 +617,8 @@ lesen*.
 | Entry | Choices |
 |---|---|
 | **c64u Joystick** | port mapping in the C64: *Normal*, *Swapped*, and depending on firmware *WASD P1* / *WASD P2* |
+| **Firmware update** | Looks for new firmware on the internet and installs it (see the *Firmware update from the internet* chapter) |
+| **Update check** | *On* = look once a day in the background and report (factory default), *Off* = manual only |
 | **Factory Reset** | all settings back to their defaults |
 
 *Factory Reset* only touches the settings. Stored Wi-Fi credentials survive —

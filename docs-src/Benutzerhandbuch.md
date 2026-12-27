@@ -51,7 +51,8 @@ Die fertige Firmware lässt sich direkt im Browser aufspielen, ganz ohne VS Code
 und PlatformIO: **https://1mhz.de/M5-webflash/** in **Chrome** oder **Edge** am Computer öffnen
 (Safari und Firefox können kein USB), den Stick per USB-**Daten**kabel anschließen,
 Gerät und Sprache wählen und auf *Installieren* klicken. Dieselbe Seite
-spielt später auch jedes Update auf.
+spielt später auch jedes Update auf – ab Version 1.7.0 geht das auch direkt am
+Gerät (Kapitel *Firmware-Update aus dem Internet*).
 
 Die Firmware von der Seite enthält keine Zugangsdaten. WLAN und die Adresse des
 c64u richtest du danach wie unten beschrieben am Gerät ein. Schlägt die
@@ -136,6 +137,8 @@ Ein Druck auf die Power-Taste (oder Joystick rechts) öffnet das Menü:
 |---|---|
 | **PowerOff** | C64 ausschalten – fragt einmal nach |
 | **CPU Speed** | Taktstufe wählen, die Liste kommt vom c64u |
+| **Kernal** | Kernal-ROM des C64 wechseln (z. B. JiffyDOS, DolphinDOS) |
+| **Config** | Konfiguration des c64u speichern oder laden |
 | **NFC / RFID** | Karten lesen und beschreiben |
 | **WLAN** | Netze einrichten und verwalten |
 | **Joystick Swap** | Joystickports am C64 tauschen (Normal ↔ Swapped) |
@@ -170,6 +173,69 @@ Gemeint ist hier die Belegung **im C64**, nicht der MiniJoyC am Stick. Einen
 eigenen Fernsteuerbefehl gibt es dafür in der Ultimate-Firmware nicht; der Stick
 setzt die Einstellung *Joystick Swapper* in der C64-Konfiguration, genau wie die
 Taktstufe. Der Stand bleibt deshalb erhalten, bis er wieder geändert wird.
+
+# Kernal wechseln
+
+Im Menü **Kernal** stehen alle Kernal-ROMs, die auf deinem c64u liegen – der
+Stick liest die Liste direkt vom Gerät. Oben steht der aktive Kernal.
+
+Mit **B** einen Kernal wählen, **PWR** setzt ihn. Der Stick stellt ihn ein,
+**speichert ihn im Flash des c64u** und startet den C64 neu. Der neue Kernal
+bleibt also auch nach dem Ausschalten aktiv. Ist der gewählte Kernal schon aktiv,
+erscheint nur *KERNAL IST AKTIV*.
+
+Neue Kernal-ROMs kopierst du wie gewohnt auf den c64u (Ordner `/Flash/roms`), dann
+tauchen sie auch im Stick auf.
+
+# Konfiguration speichern und laden
+
+Unter **Config** sicherst du die ganze Einstellung des c64u in eine Datei oder
+lädst eine gespeicherte zurück – etwa eine Konfiguration pro Spiel oder Demo.
+
+Die Dateien liegen **auf dem c64u** und haben dessen eigenes Format (`.cfg`), wie
+*Save to file* im Menü des c64u. Du kannst sie deshalb auch im c64u-Menü laden
+und dort umbenennen, und umgekehrt lädt der Stick Dateien, die du am c64u
+gespeichert hast.
+
+Voraussetzung: Am c64u ist unter *Network Settings* der **FTP File Service**
+eingeschaltet (Werkseinstellung). Darüber liest und schreibt der Stick die
+Dateien.
+
+## Speichern
+
+Bei den Rückfragen wählst du mit **B**, **PWR** bestätigt, **A** geht zurück.
+
+1. **Config → Speichern** wählen.
+2. Frage *in /Flash/config speichern?* – **Ja** (Vorwahl) speichert sofort dort.
+3. **Nein, Verzeichnis wählen** zeigt die Ordner des c64u. **PWR** öffnet einen Ordner, *.. zurück* geht eine Ebene hoch, **[ hier speichern ]** legt die Datei
+   im offenen Ordner ab.
+
+Der Dateiname setzt sich aus dem aktiven Kernal und Datum/Uhrzeit zusammen, z. B.
+`C64DolphinDos26_261227-1405.cfg` (Jahr, Monat, Tag – Stunde, Minute). Wird der
+Name länger als 31 Zeichen, steht nur das Datum darin. Gibt es den Namen schon,
+wird `-2` angehängt. Die Uhrzeit holt sich der Stick aus dem Internet.
+
+## Laden
+
+1. **Config → Laden** wählen.
+2. Frage *aus /Flash/config laden?* – **Ja** zeigt die Dateien dort, **Nein** lässt
+   dich in einem anderen Ordner suchen.
+3. Datei wählen.
+4. Frage *aktuelle Config vorher sichern?* – Vorwahl **Nein**. Mit **Ja** wird die
+   aktuelle Einstellung vorher als `aktuell_<Datum>.cfg` in denselben Ordner
+   geschrieben.
+
+Danach setzt der Stick alle Werte, **speichert sie im Flash** des c64u und startet
+den C64 neu. Die geladene Konfiguration bleibt also auch nach dem Ausschalten.
+
+## Gut zu wissen
+
+- Die Abschnitte **Network**, **Ethernet** und **WiFi** werden beim Speichern und
+  beim Laden immer ausgelassen. So kann eine Konfiguration den c64u nicht so
+  umstellen, dass der Stick ihn nicht mehr erreicht.
+- Eine Datei darf auch nur einen Teil enthalten, z. B. nur den Kernal – dann
+  ändert sich auch nur dieser Teil.
+- Per Karte geht es ohne Rückfrage, siehe *Befehlskarten*.
 
 # WLAN einrichten
 
@@ -365,13 +431,16 @@ Möglich sind:
 | **CPU x MHz** | Taktstufe setzen |
 | **Joystick tauschen** | Joystickports umschalten (Normal ↔ Swapped) |
 | **Joystick Normal / Swapped / WASD P1 / WASD P2** | Portbelegung fest setzen |
+| **Kernal …** | Wechselt den Kernal dauerhaft und startet den C64 neu |
+| **Config …** | Lädt eine Konfiguration vom c64u dauerhaft und startet neu |
 
 ## Eine Befehlskarte anlegen
 
 1. *NFC / RFID → CMD-Karte* wählen.
 2. Aus der Liste den gewünschten Befehl aussuchen. Die Joystick-Belegungen und
    die CPU-Stufen holt der Stick vorher beim c64u ab; rechts steht *JOY* oder
-   *CPU*.
+   *CPU*. Danach folgen die Kernal-ROMs (*KRN*) und die Dateien aus
+   `/Flash/config` (*CFG*).
 3. Karte auflegen. *KARTE OK* bedeutet: geschrieben und zur Kontrolle wieder
    eingelesen.
 
@@ -421,6 +490,8 @@ CMD:JOY             Joystickports umschalten
 CMD:JOY=SWAPPED     Ports fest setzen; auch NORMAL, WASD1, WASD2
 CMD:DIRECT=192.168.4  Direktmodus mit diesem Netz einschalten
 CMD:DIRECT=OFF      Direktmodus aus, zurück ins gespeicherte WLAN
+CMD:KERNAL=JiffyDOS_C64.bin   Kernal wechseln (dauerhaft, Neustart)
+CMD:CFG=JiffyDos601.cfg      Konfiguration laden (dauerhaft, Neustart)
 ```
 
 Groß- und Kleinschreibung sowie Leerzeichen sind egal. Dasselbe Format benutzen
@@ -491,6 +562,35 @@ der schlafende c64u im Direktnetz angemeldet bleibt.
   kein WLAN eingerichtet –, meldet POWER *c64u NICHT ERREICHBAR*.
 - Läuft der c64u, bleibt POWER das normale Ausschalten mit Abfrage.
 
+# Firmware-Update aus dem Internet
+
+Ab Version 1.7.0 holt sich der Stick neue Firmware selbst – ohne Computer.
+
+1. **Settings → Firmware-Update** wählen. Oben steht die installierte Version.
+2. Der Stick fragt bei 1mhz.de nach. Es erscheint *aktuell* oder die neue
+   Version mit ihrer Größe.
+3. **PWR** spielt sie auf. Ein Balken zeigt den Fortschritt, danach startet der
+   Stick neu. Einstellungen und WLAN-Daten bleiben erhalten.
+
+Das Update geht nur im Heimnetz, nicht im Direktmodus (dort fehlt das Internet).
+
+**Automatische Suche:** Ist *Settings → Update-Suche* auf *On* (ab Werk), sieht der
+Stick **einmal am Tag** von selbst nach – im Hintergrund, kurz nachdem er sich
+verbunden hat und auf dem Startbild steht. Gibt es eine neue Version, erscheint
+kurz *UPDATE v…*, der Menüpunkt **Settings** wird blau, und unter *Firmware-Update* steht *neu …*. Aufgespielt wird
+nie von selbst, sondern erst, wenn du es im Menü bestätigst.
+
+**Sicherheit:** Jede Firmware ist digital signiert. Der Stick prüft die Signatur
+und die Prüfsumme und spielt nur Firmware auf, die vom Projekt stammt und für
+genau dieses Gerät und diese Sprache gebaut ist. Bricht der Download ab, bleibt die
+bisherige Firmware unverändert.
+
+**Einmalig nötig:** Für das Update braucht der Stick eine neue Aufteilung seines
+Speichers. Wer von einer Version vor 1.7.0 kommt, spielt 1.7.0 deshalb **einmal**
+über die Webflash-Seite auf (siehe *Firmware aufspielen*). Bei der Frage, ob das
+Gerät gelöscht werden soll, *nicht löschen* wählen, dann bleiben die Einstellungen
+erhalten. Alle weiteren Updates gehen dann über das Menü.
+
 # Einstellungen im Überblick
 
 Alle Einstellungen werden sofort gespeichert und überstehen einen Neustart.
@@ -531,6 +631,8 @@ schaltet die Hintergrundabfrage ganz ab; Karten gehen dann nur noch über
 | Eintrag | Auswahl |
 |---|---|
 | **c64u Joystick** | Portbelegung im C64: *Normal*, *Swapped*, je nach Firmware *WASD P1* / *WASD P2* |
+| **Firmware-Update** | Sucht im Internet nach neuer Firmware und spielt sie auf (siehe Kapitel *Firmware-Update aus dem Internet*) |
+| **Update-Suche** | *On* = einmal am Tag im Hintergrund nachsehen und melden (ab Werk), *Off* = nur von Hand |
 | **Factory Reset** | alle Einstellungen auf die Werkswerte zurück |
 
 *Factory Reset* betrifft nur die Einstellungen. Gespeicherte WLAN-Zugänge

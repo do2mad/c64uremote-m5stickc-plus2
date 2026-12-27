@@ -12,6 +12,9 @@ erweitert von Martin Oswald ([@mad](https://1MHz.de)).
 |---|---|
 | Reset, Reboot, PowerOff, Ultimate-Menü | über Menü, Tasten oder NFC-Karte |
 | CPU-Geschwindigkeit umschalten | Liste kommt vom c64u |
+| **Kernal wechseln** | Kernal-ROM des c64u, dauerhaft + Neustart (seit v1.7.0) |
+| **Konfiguration speichern/laden** | `.cfg` im Format des c64u per FTP, Standard `/Flash/config` (seit v1.7.0) |
+| **Firmware-Update aus dem Internet** | signiert, von 1mhz.de, Suche einmal am Tag (seit v1.7.0) |
 | **Joystickports tauschen** | Config *Joystick Swapper* im c64u, Normal / Swapped / WASD |
 | Verbindungstest und Statusanzeige | WLAN, Erreichbarkeit, Passwort |
 | **WLAN per NFC-Karte einrichten** | eine am M5Dial oder Core beschriebene Karte auflegen – kein Neuflashen |
@@ -19,7 +22,7 @@ erweitert von Martin Oswald ([@mad](https://1MHz.de)).
 | **Setup-Portal** | eigener Accesspoint mit Weboberfläche, falls keine Karte zur Hand ist |
 | **Direktmodus** | eigenes WLAN ohne Router für Treffen: Netz `C64uRemote-Direct`, c64u unter `192.168.4.64` (oder `192.168.2.64`) |
 | **Wake on LAN** | c64u ab Firmware 1.2 über das WLAN wecken: Menüpunkt *Wecken* bzw. Joystick runter, Rückfrage NEIN/JA (seit v1.6.0) |
-| **Befehlskarten lesen** | `CMD:RESET`, `CMD:REBOOT`, `CMD:MENU`, `CMD:POWEROFF`, `CMD:M5OFF`, `CMD:CPU=…`, `CMD:JOY`, `CMD:DIRECT` |
+| **Befehlskarten lesen** | `CMD:RESET`, `CMD:REBOOT`, `CMD:MENU`, `CMD:POWEROFF`, `CMD:M5OFF`, `CMD:CPU=…`, `CMD:JOY`, `CMD:DIRECT`, `CMD:KERNAL=…`, `CMD:CFG=…` |
 | **Karten beschreiben** | Befehlskarten und WLAN-Karten |
 | MiniJoyC (HAT-Port) | wie bisher, optional |
 
@@ -53,7 +56,7 @@ Stick drücken = Ultimate-Menü. Auf dem Startbild: hoch = Reset, runter = Power
 ### Menü
 
 ```
-PowerOff · CPU Speed · NFC / RFID · WLAN · Joystick Swap · Status · Settings
+PowerOff · CPU Speed · Kernal · Config · NFC / RFID · WLAN · Joystick Swap · Status · Settings
 ```
 
 `Joystick Swap` tauscht die Joystickports **im c64u** (nicht den MiniJoyC):
@@ -157,6 +160,9 @@ Zusätzlich setzt `setup()` `cfg.fallback_board` auf den Plus2 – falls die
 automatische Erkennung doch einmal danebengreift.
 
 ## Speicher
+
+Partitionstabelle `min_spiffs.csv`: zwei Programmplätze zu je 1,875 MB für das
+Firmware-Update aus dem Internet (seit v1.7.0; der Wechsel braucht einmal USB/Webflash).
 
 Die beiden Logo-Caches (je 240 × 135 × 2 = 64 kB) liegen im PSRAM; ist keins
 aktiv, weicht der Code auf den internen Speicher aus. Reicht auch der nicht,
